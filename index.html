@@ -142,7 +142,7 @@ textarea#text::placeholder{color:var(--muted)}
         aria-label="Shared text"></textarea>
       <div class="foot">
         <span id="xfer" class="xfer" hidden></span>
-        <span id="footnote">Text goes straight between the connected browsers and is never saved. No length limit.</span>
+        <span id="footnote">Text is encrypted between the connected browsers and is never saved. No length limit.</span>
       </div>
     </section>
 
@@ -2506,6 +2506,12 @@ var qrcode = function() {
    { host: 'peer.example.com', port: 443, path: '/', secure: true }                              */
 const PEER_OPTIONS = window.TEXT_BRIDGE_PEER_OPTIONS || {};
 
+/* Encrypted relays, used only when the two browsers cannot reach each other directly (for example a
+   phone on mobile data). These are public MQTT brokers; they only ever see ciphertext.             */
+const RELAYS = window.TEXT_BRIDGE_RELAYS || ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt'];
+const DIRECT = (() => { if (window.TEXT_BRIDGE_DIRECT === false) return false; try { return localStorage.getItem('textbridge.direct') !== 'off'; } catch { return true; } })();
+const DIRECT_WAIT = 5000;      // ms to wait for a direct connection before using the relay
+
 const ID_PREFIX = 'textbridge-';
 const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';   // no I, L, O, 0, 1
 const CODE_LEN = 8;
@@ -2594,12 +2600,14 @@ class Link {
     this.queue = Promise.resolve();
     this.parts = null; this.lastSeen = Date.now(); this.dead = false;
     conn.on('data', d => this.receive(d));
+    if (conn.relay) conn.on('alive', () => { this.lastSeen = Date.now(); });
   }
   get open() { return !this.dead && this.conn.open; }
   send(obj) { this.queue = this.queue.then(() => this.transmit(obj)).catch(() => {}); }
   beat() { if (this.open) { try { this.conn.send('H'); } catch {} } }
   close() { this.dead = true; try { this.conn.close(); } catch {} }
   async drain() {
+    if (this.conn.relay) return this.conn.drain();
     const dc = this.conn.dataChannel;
     while (this.open && dc && dc.readyState === 'open' && dc.bufferedAmount > 262144) await sleep(20);
   }
@@ -2732,24 +2740,300 @@ function onHostMsg(link, m) {
 }
 
 /* ---------- status ---------- */
-let peerCount = 1, lockedOut = false, brokerUp = false;
+let peerCount = 1, lockedOut = false, brokerUp = false, usingRelay = false;
 function setStatus(tone, text) { statusEl.dataset.tone = tone; statusEl.textContent = text; }
 function hostStatus() {
   const n = links.size;
-  if (n > 0) setStatus('ok', n === 1 ? '1 device connected' : n + ' devices connected');
-  else if (!brokerUp) setStatus('wait', 'Starting the session');
+  let viaRelay = 0;
+  for (const l of links) if (l.conn.relay) viaRelay++;
+  const tail = !viaRelay ? '' : viaRelay === n ? ' through relay' : ' · ' + viaRelay + ' through relay';
+  if (n > 0) setStatus('ok', (n === 1 ? '1 device connected' : n + ' devices connected') + tail);
+  else if (!brokerUp && !relayReady()) setStatus('wait', 'Starting the session');
   else setStatus('wait', locked ? 'Locked. No device connected' : 'Ready. Waiting for a device');
   broadcast({ k: 'peers', n: n + 1 });
 }
 function setGuestStatus(state) {
-  if (state === 'ok') setStatus('ok', peerCount > 2 ? 'Connected · ' + peerCount + ' devices' : 'Connected');
+  if (state === 'ok') setStatus('ok', (usingRelay ? 'Connected through relay' : 'Connected') + (peerCount > 2 ? ' · ' + peerCount + ' devices' : ''));
   else if (state === 'locked') setStatus('bad', 'This session is locked');
   else if (state === 'missing') setStatus('bad', 'Session ' + pretty(code) + ' is not online. Retrying');
-  else setStatus('wait', state === 'retry' ? 'Connection lost. Reconnecting' : 'Connecting');
+  else if (state === 'relay') setStatus('wait', 'No direct route. Trying the encrypted relay');
+  else setStatus('wait', state === 'retry' ? 'Connection lost. Reconnecting' : 'Connecting to session ' + pretty(code));
+}
+
+/* ---------- encrypted relay: small crypto and MQTT helpers ---------- */
+const canRelay = !!(window.crypto && crypto.subtle && window.WebSocket) && RELAYS.length > 0;
+const te = new TextEncoder(), td = new TextDecoder();
+const hex = u8 => Array.from(u8, b => b.toString(16).padStart(2, '0')).join('');
+const unhex = h => Uint8Array.from(h.match(/../g), x => parseInt(x, 16));
+const b64 = u8 => btoa(String.fromCharCode.apply(null, u8));
+const unb64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
+const rand = n => crypto.getRandomValues(new Uint8Array(n));
+const EMPTY = new Uint8Array(0);
+function concat(...parts) {
+  let n = 0; for (const p of parts) n += p.length;
+  const out = new Uint8Array(n); let i = 0;
+  for (const p of parts) { out.set(p, i); i += p.length; }
+  return out;
+}
+const HELLO_AAD = te.encode('text-bridge hello'), REPLY_AAD = te.encode('text-bridge reply');
+
+// The session code gives a handshake key and an unguessable topic name. Text itself is encrypted
+// with a fresh key agreed per device (ECDH), so knowing the code is not enough to read along.
+async function deriveRelayKeys(c) {
+  const base = await crypto.subtle.importKey('raw', te.encode(c), 'PBKDF2', false, ['deriveBits']);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: te.encode('text-bridge relay v1'), iterations: 150000 }, base, 384));
+  const hk = await crypto.subtle.importKey('raw', bits.slice(0, 32), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  return { hk, topic: 'tbr1/' + hex(bits.slice(32, 48)) };
+}
+async function seal(key, plain, aad) {
+  const iv = rand(12);
+  return concat(iv, new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, plain)));
+}
+async function unseal(key, data, aad) {
+  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: data.slice(0, 12), additionalData: aad }, key, data.slice(12)));
+}
+const newPair = () => crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+const exportPub = async pair => b64(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)));
+async function pairKey(priv, peerPub, salt) {
+  const pub = await crypto.subtle.importKey('raw', unb64(peerPub), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: pub }, priv, 256);
+  const k = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: te.encode(salt), info: te.encode('text-bridge pair v1') },
+    k, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+// Minimal MQTT 3.1.1 client over WebSocket: connect, subscribe, publish (QoS 0), ping.
+class Mqtt {
+  constructor(url, h) { this.url = url; this.h = h; this.ready = false; this.subs = new Set(); this.stopped = false; this.buf = EMPTY; this.start(); }
+  start() {
+    if (this.stopped) return;
+    let ws;
+    try { ws = new WebSocket(this.url, 'mqtt'); } catch { this.again(); return; }
+    ws.binaryType = 'arraybuffer'; this.ws = ws; this.buf = EMPTY;
+    ws.onopen = () => { const id = te.encode('tb' + hex(rand(8))); this.raw(0x10, concat(new Uint8Array([0, 4, 77, 81, 84, 84, 4, 2, 0, 60, 0, id.length]), id)); };
+    ws.onmessage = e => { try { this.feed(new Uint8Array(e.data)); } catch (err) { console.warn('Text bridge relay:', err); } };
+    ws.onerror = () => {};
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      const was = this.ready; this.ready = false; clearInterval(this.ping);
+      if (was) this.h.down(this);
+      this.again();
+    };
+  }
+  again() { if (!this.stopped) { clearTimeout(this.timer); this.timer = setTimeout(() => this.start(), 3000); } }
+  raw(first, body) {
+    const head = [first]; let n = body.length;
+    do { let b = n % 128; n = Math.floor(n / 128); if (n > 0) b |= 128; head.push(b); } while (n > 0);
+    try { this.ws.send(concat(new Uint8Array(head), body)); return true; } catch { return false; }
+  }
+  feed(add) {
+    this.buf = this.buf.length ? concat(this.buf, add) : add;
+    for (;;) {
+      const b = this.buf;
+      if (b.length < 2) return;
+      let len = 0, mul = 1, i = 1, ok = false;
+      while (i < b.length && i < 5) { const x = b[i++]; len += (x & 127) * mul; mul *= 128; if (!(x & 128)) { ok = true; break; } }
+      if (!ok || b.length < i + len) return;
+      const type = b[0] >> 4, qos = (b[0] >> 1) & 3, body = b.subarray(i, i + len);
+      this.buf = b.subarray(i + len);
+      if (type === 2) {                                   // CONNACK
+        if (body[1] !== 0) { try { this.ws.close(); } catch {} return; }
+        this.ready = true;
+        clearInterval(this.ping); this.ping = setInterval(() => this.raw(0xC0, EMPTY), 20000);
+        for (const t of this.subs) this.sendSub(t);
+        this.h.up(this);
+      } else if (type === 3) {                            // PUBLISH
+        const tl = (body[0] << 8) | body[1];
+        this.h.msg(this, body.slice(2 + tl + (qos ? 2 : 0)));
+      }
+    }
+  }
+  sendSub(topic) { const t = te.encode(topic); this.raw(0x82, concat(new Uint8Array([0, 1, t.length >> 8, t.length & 255]), t, new Uint8Array([0]))); }
+  subscribe(topic) { this.subs.add(topic); if (this.ready) this.sendSub(topic); }
+  publish(topic, payload) {
+    if (!this.ready) return false;
+    const t = te.encode(topic);
+    return this.raw(0x30, concat(new Uint8Array([t.length >> 8, t.length & 255]), t, payload));
+  }
+  stop() { this.stopped = true; this.ready = false; clearTimeout(this.timer); clearInterval(this.ping); try { this.ws.close(); } catch {} }
+}
+
+// One encrypted, ordered, loss-tolerant stream to another browser through a relay.
+// Brokers may drop messages when busy, so every message is numbered, acknowledged and resent if needed.
+const WINDOW = 16;
+class RelayConn {
+  constructor(mq, topicOut, gid, key, dirOut) {
+    this.mq = mq; this.topicOut = topicOut; this.gid = gid; this.key = key;
+    this.aadOut = concat(new Uint8Array([3, dirOut]), gid); this.aadIn = concat(new Uint8Array([3, dirOut === 1 ? 2 : 1]), gid);
+    this.relay = true; this.open = true; this.h = {};
+    this.q = []; this.unacked = []; this.base = 0; this.expect = 0; this.ooo = new Map();
+    this.pace = 0; this.lastProgress = Date.now(); this.lastResend = 0; this.lastAck = 0; this.sinceAck = 0; this.ackTimer = null;
+    this.inbox = Promise.resolve(); this.outbox = Promise.resolve();
+    this.ticker = setInterval(() => this.tick(), 500);
+  }
+  on(ev, fn) { (this.h[ev] || (this.h[ev] = [])).push(fn); }
+  emit(ev, arg) { for (const f of this.h[ev] || []) { try { f(arg); } catch (e) { console.warn(e); } } }
+  async put(kind, seq, body) {                            // kind 0 = data, 1 = ack, 2 = bye
+    const head = new Uint8Array(5); head[0] = kind; new DataView(head.buffer).setUint32(1, seq);
+    const sealed = await seal(this.key, concat(head, body), this.aadOut);
+    if (this.open || kind === 2) this.mq.publish(this.topicOut, concat(new Uint8Array([3]), this.gid, sealed));
+  }
+  send(str) { if (this.open) { this.q.push(str); this.pump(); } }
+  pump() {
+    this.outbox = this.outbox.then(async () => {
+      while (this.open && this.q.length && this.unacked.length < WINDOW) {
+        const body = te.encode(this.q.shift()), seq = this.base + this.unacked.length;
+        if (!this.unacked.length) this.lastProgress = Date.now();
+        this.unacked.push(body);
+        await this.put(0, seq, body);
+        if (body.length > 1500) await sleep(40 + this.pace);
+      }
+    }).catch(() => {});
+  }
+  async drain() { while (this.open && this.q.length >= 4) await sleep(30); }
+  resend(have) {                                          // resend what the other side is missing
+    this.lastResend = Date.now(); this.pace = Math.min(200, this.pace + 10);
+    const base = this.base, list = [];
+    let top = base + 1;                                   // without other news, only the oldest message
+    if (have && have.size) top = Math.min(base + this.unacked.length, Math.max(...have));
+    for (let seq = base; seq < top; seq++) if (!have || !have.has(seq)) list.push([seq, this.unacked[seq - base]]);
+    this.outbox = this.outbox.then(async () => {
+      for (const [seq, body] of list) if (this.open && seq >= this.base && body) await this.put(0, seq, body);
+    }).catch(() => {});
+  }
+  tick() {
+    const now = Date.now();
+    if (this.open && this.unacked.length && now - this.lastProgress > 1200 && now - this.lastResend > 1200) this.resend(null);
+  }
+  ack(urgent) {
+    const fire = () => {
+      clearTimeout(this.ackTimer); this.ackTimer = null; this.lastAck = Date.now(); this.sinceAck = 0;
+      const held = [...this.ooo.keys()].slice(0, 64), body = new Uint8Array(held.length * 4), dv = new DataView(body.buffer);
+      held.forEach((seq, i) => dv.setUint32(i * 4, seq));    // messages already here beyond the gap
+      this.put(1, this.expect, body).catch(() => {});
+    };
+    if (urgent ? Date.now() - this.lastAck > 150 : ++this.sinceAck >= 8) fire();
+    else if (!this.ackTimer) this.ackTimer = setTimeout(fire, 120);
+  }
+  receive(sealed) {
+    this.inbox = this.inbox.then(async () => {
+      if (!this.open) return;
+      let p;
+      try { p = await unseal(this.key, sealed, this.aadIn); } catch { return; }
+      const kind = p[0], seq = new DataView(p.buffer, p.byteOffset + 1, 4).getUint32(0), body = p.subarray(5);
+      this.emit('alive');
+      if (kind === 2) { this.shut(); return; }
+      if (kind === 1) {
+        if (seq > this.base && seq <= this.base + this.unacked.length) {
+          this.unacked.splice(0, seq - this.base); this.base = seq;
+          this.lastProgress = Date.now(); this.pace = Math.max(0, this.pace - 5);
+          this.pump();
+        } else if (seq === this.base && this.unacked.length && Date.now() - this.lastResend > 250) {
+          const have = new Set(), dv = new DataView(body.buffer, body.byteOffset, body.length - body.length % 4);
+          for (let i = 0; i < dv.byteLength; i += 4) have.add(dv.getUint32(i));
+          this.resend(have);
+        }
+        return;
+      }
+      if (seq === this.expect) {
+        this.take(body);
+        while (this.ooo.has(this.expect)) { const b = this.ooo.get(this.expect); this.ooo.delete(this.expect); this.take(b); }
+        this.ack(this.ooo.size > 0);
+      } else {
+        if (seq > this.expect && seq < this.expect + 4 * WINDOW) this.ooo.set(seq, body);
+        this.ack(true);                                   // tells the sender which message is missing
+      }
+    }).catch(e => console.warn('Text bridge relay:', e));
+  }
+  take(body) { this.expect++; this.emit('data', td.decode(body)); }
+  close() { if (this.open) { this.put(2, 0, EMPTY).catch(() => {}); this.shut(); } }
+  shut() {
+    if (!this.open) return;
+    this.open = false; clearInterval(this.ticker); clearTimeout(this.ackTimer);
+    this.emit('close');
+  }
+}
+
+/* ---------- encrypted relay: joining ---------- */
+const relay = { mqs: [], conns: new Map(), keys: null, chain: Promise.resolve(), seen: new Set(), goneAt: new Map() };
+const myGid = canRelay ? rand(8) : EMPTY, myGidHex = hex(myGid);
+let pendingHello = null, guestRelayConn = null;
+const relayReady = () => relay.mqs.some(m => m.ready);
+
+function startRelay() {
+  if (!canRelay) return;
+  stopRelay();
+  const keys = relay.keys = deriveRelayKeys(code);
+  relay.mqs = RELAYS.map(url => {
+    const mq = new Mqtt(url, {
+      up: () => { if (!isGuest) hostStatus(); },
+      down: m => {
+        for (const c of [...relay.conns.values()]) if (c.mq === m) c.shut();
+        if (guestRelayConn && guestRelayConn.mq === m) guestRelayConn.shut();
+        if (!isGuest) hostStatus();
+      },
+      msg: (m, payload) => {
+        relay.chain = relay.chain.then(() => keys === relay.keys ? (isGuest ? guestRelayMsg(m, payload) : hostRelayMsg(m, payload)) : null)
+          .catch(e => console.warn('Text bridge relay:', e));
+      },
+    });
+    keys.then(k => mq.subscribe(isGuest ? k.topic + '/g/' + myGidHex : k.topic + '/h')).catch(() => {});
+    return mq;
+  });
+}
+function stopRelay() {
+  for (const m of relay.mqs) m.stop();
+  relay.mqs = [];
+  for (const c of [...relay.conns.values()]) c.shut();
+  relay.conns.clear(); relay.seen.clear(); relay.goneAt.clear();
+}
+
+async function hostRelayMsg(mq, payload) {
+  const k = await relay.keys;
+  const reply = async (gid, obj) => mq.publish(k.topic + '/g/' + gid, concat(new Uint8Array([2]), await seal(k.hk, te.encode(JSON.stringify(obj)), REPLY_AAD)));
+  if (payload[0] === 1) {                                 // a device asks to join
+    let m;
+    try { m = JSON.parse(td.decode(await unseal(k.hk, payload.subarray(1), HELLO_AAD))); } catch { return; }
+    if (!m || !/^[0-9a-f]{16}$/.test(m.gid) || typeof m.pub !== 'string' || !/^[0-9a-f]{24}$/.test(m.a) || relay.seen.has(m.a)) return;
+    relay.seen.add(m.a);
+    if (locked) { await reply(m.gid, { t: 'locked', a: m.a }); return; }
+    const pair = await newPair();
+    const key = await pairKey(pair.privateKey, m.pub, m.a + code);
+    const old = relay.conns.get(m.gid);
+    if (old) old.shut();
+    const conn = new RelayConn(mq, k.topic + '/g/' + m.gid, unhex(m.gid), key, 2);
+    relay.conns.set(m.gid, conn);
+    conn.on('close', () => { if (relay.conns.get(m.gid) === conn) relay.conns.delete(m.gid); });
+    await reply(m.gid, { t: 'welcome', a: m.a, pub: await exportPub(pair) });
+    adoptGuest(conn);
+  } else if (payload[0] === 3 && payload.length > 9) {    // text traffic from a joined device
+    const gid = hex(payload.subarray(1, 9)), conn = relay.conns.get(gid);
+    if (conn) { if (conn.mq === mq) conn.receive(payload.subarray(9)); }
+    else if (Date.now() - (relay.goneAt.get(gid) || 0) > 3000) { relay.goneAt.set(gid, Date.now()); await reply(gid, { t: 'gone' }); }
+  }
+}
+async function guestRelayMsg(mq, payload) {
+  const k = await relay.keys;
+  if (payload[0] === 2) {
+    let m;
+    try { m = JSON.parse(td.decode(await unseal(k.hk, payload.subarray(1), REPLY_AAD))); } catch { return; }
+    const p = pendingHello;
+    if (m.t === 'gone') { if (guestRelayConn && guestRelayConn.mq === mq) guestRelayConn.shut(); }
+    else if (p && p.mq === mq && m.a === p.a) {
+      pendingHello = null;
+      if (m.t === 'locked') p.done('locked');
+      else if (m.t === 'welcome' && typeof m.pub === 'string') {
+        p.done(new RelayConn(mq, k.topic + '/h', myGid, await pairKey(p.priv, m.pub, p.a + code), 1));
+      }
+    }
+  } else if (payload[0] === 3 && payload.length > 9 && guestRelayConn && guestRelayConn.mq === mq && guestRelayConn.open) {
+    guestRelayConn.receive(payload.subarray(9));
+  }
 }
 
 /* ---------- pairing ---------- */
-let peer = null, retryTimer = null, peerTimer = null, intentional = false;
+let peer = null, retryTimer = null, peerTimer = null, intentional = false, connecting = false, directAbort = null;
 
 function startPeer() {
   clearTimeout(peerTimer);
@@ -2777,33 +3061,32 @@ function startPeer() {
     if (peer !== p) return;
     const type = err && err.type;
     if (type === 'unavailable-id' && !isGuest) {          // the code is in use (often a duplicated tab)
-      code = newCode(); store.set(code); renderShare();
+      code = newCode(); store.set(code); renderShare(); startRelay();
     } else if (type === 'peer-unavailable' && isGuest) {
-      dropHostLink(); setGuestStatus('missing'); retry(3000);
-    } else if (type === 'browser-incompatible') {
-      setStatus('bad', 'This browser cannot make direct connections');
-    } else if (!brokerUp && (isGuest ? !hostLink : links.size === 0)) {
-      setStatus('bad', 'Cannot reach the pairing service. Retrying');
+      if (directAbort) directAbort();                     // not reachable directly: go straight to the relay
+    } else if (type === 'browser-incompatible' && !canRelay) {
+      setStatus('bad', 'This browser cannot connect to other devices');
     }
   });
   if (!isGuest) p.on('connection', conn => acceptGuest(conn));
 }
 
+function adoptGuest(conn) {
+  const link = new Link(conn, onGuestMsg);
+  links.add(link);
+  flushLocal();
+  link.send(fullMsg());
+  hostStatus();
+  const gone = () => { link.dead = true; if (links.delete(link)) hostStatus(); };
+  conn.on('close', gone);
+  conn.on('error', gone);
+}
 function acceptGuest(conn) {
   if (locked) {
     conn.on('open', () => { try { conn.send('L'); } catch {} setTimeout(() => { try { conn.close(); } catch {} }, 600); });
     return;
   }
-  const link = new Link(conn, onGuestMsg);
-  conn.on('open', () => {
-    links.add(link);
-    flushLocal();
-    link.send(fullMsg());
-    hostStatus();
-  });
-  const gone = () => { link.dead = true; if (links.delete(link)) hostStatus(); };
-  conn.on('close', gone);
-  conn.on('error', gone);
+  conn.on('open', () => adoptGuest(conn));
 }
 
 function dropHostLink() {
@@ -2814,27 +3097,86 @@ function retry(ms) {
   clearTimeout(retryTimer);
   retryTimer = setTimeout(connectToHost, ms);
 }
-function connectToHost() {
+function adoptHost(link, viaRelay) { hostLink = link; usingRelay = viaRelay; lockedOut = false; awaitingFull = true; setGuestStatus('ok'); }
+function hostLinkGone(link) {
+  link.dead = true;
+  if (hostLink !== link) return;
+  hostLink = null;
+  if (lockedOut) { setGuestStatus('locked'); retry(8000); }
+  else { setGuestStatus('retry'); retry(1200); }
+}
+async function tryDirect() {
+  if (!DIRECT || !peer) return false;
+  while (!brokerUp && performance.now() < 7000) await sleep(100);   // a slow first answer from the pairing service is normal
+  return new Promise(res => {
+    if (!peer || peer.destroyed || peer.disconnected || !brokerUp) { res(false); return; }
+    let conn;
+    try { conn = peer.connect(ID_PREFIX + code.toLowerCase(), { reliable: true, serialization: 'raw' }); } catch { conn = null; }
+    if (!conn) { res(false); return; }
+    const link = new Link(conn, onHostMsg);
+    let settled = false;
+    const fail = () => {
+      if (settled) return;
+      settled = true; clearTimeout(t); directAbort = null;
+      link.dead = true; try { conn.close(); } catch {}
+      res(false);
+    };
+    const t = setTimeout(fail, DIRECT_WAIT);
+    directAbort = fail;
+    conn.on('open', () => {
+      if (settled) return;
+      settled = true; clearTimeout(t); directAbort = null;
+      adoptHost(link, false); res(true);
+    });
+    const gone = () => { if (settled) hostLinkGone(link); else fail(); };
+    conn.on('close', gone);
+    conn.on('error', gone);
+  });
+}
+async function tryRelay() {
+  if (!canRelay) return false;
+  const k = await relay.keys;
+  for (let t0 = Date.now(); !relayReady() && Date.now() - t0 < 6000;) await sleep(150);
+  for (const mq of relay.mqs) {
+    if (!mq.ready) continue;
+    const pair = await newPair(), a = hex(rand(12)), pub = await exportPub(pair);
+    const hello = concat(new Uint8Array([1]), await seal(k.hk, te.encode(JSON.stringify({ t: 'hello', gid: myGidHex, pub, a })), HELLO_AAD));
+    const got = await new Promise(res => {
+      let finished = false;
+      const done = v => { if (!finished) { finished = true; res(v); } else if (v && v.shut) v.shut(); };
+      pendingHello = { a, priv: pair.privateKey, mq, done };
+      mq.publish(k.topic + '/h', hello);
+      setTimeout(() => done(null), 4000);
+    });
+    if (pendingHello && pendingHello.a === a) pendingHello = null;
+    if (got === 'locked') return 'locked';
+    if (got) {
+      guestRelayConn = got;
+      const link = new Link(got, onHostMsg);
+      adoptHost(link, true);
+      got.on('close', () => { if (guestRelayConn === got) guestRelayConn = null; hostLinkGone(link); });
+      return true;
+    }
+  }
+  return false;
+}
+async function connectToHost() {
   clearTimeout(retryTimer);
-  if (!peer || peer.destroyed || peer.disconnected) return;   // runs again when the pairing service answers
-  if (hostLink && hostLink.open) return;
-  dropHostLink();
-  if (!lockedOut) setGuestStatus(ver || shadow ? 'retry' : 'connecting');
-  const conn = peer.connect(ID_PREFIX + code.toLowerCase(), { reliable: true, serialization: 'raw' });
-  const link = new Link(conn, onHostMsg);
-  hostLink = link;
-  const giveUp = setTimeout(() => { if (hostLink === link && !conn.open) { dropHostLink(); retry(1500); } }, 15000);
-  conn.on('open', () => { clearTimeout(giveUp); lockedOut = false; awaitingFull = true; });
-  const gone = () => {
-    clearTimeout(giveUp);
-    link.dead = true;
-    if (hostLink !== link) return;
-    hostLink = null;
-    if (lockedOut) { setGuestStatus('locked'); retry(8000); }
-    else { setGuestStatus('retry'); retry(2000); }
-  };
-  conn.on('close', gone);
-  conn.on('error', gone);
+  if (connecting || (hostLink && hostLink.open)) return;
+  connecting = true;
+  try {
+    dropHostLink();
+    if (!lockedOut) setGuestStatus(ver || shadow ? 'retry' : 'connecting');
+    let ok = await tryDirect();
+    if (!ok) {
+      if (!lockedOut && canRelay && DIRECT) setGuestStatus('relay');
+      ok = await tryRelay();
+    }
+    if (ok === 'locked') { lockedOut = true; setGuestStatus('locked'); retry(8000); }
+    else if (!ok) { if (!lockedOut) setGuestStatus('missing'); retry(3000); }
+  } catch (e) {
+    console.warn('Text bridge:', e); retry(3000);
+  } finally { connecting = false; }
 }
 
 setInterval(() => {
@@ -2853,6 +3195,9 @@ setInterval(() => {
 }, 4000);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && isGuest && !(hostLink && hostLink.open)) retry(100);
+});
+window.addEventListener('pagehide', () => {               // tell the other side right away instead of timing out
+  if (isGuest) { if (hostLink) hostLink.close(); } else for (const l of links) l.close();
 });
 
 /* ---------- pairing rail ---------- */
@@ -2939,7 +3284,7 @@ $('newSession').addEventListener('click', () => {
   try { peer.destroy(); } catch {}
   intentional = false;
   code = newCode(); store.set(code); ver = 0;
-  renderShare(); hostStatus(); startPeer();
+  renderShare(); startRelay(); hostStatus(); startPeer();
   toast('New code ready. The old one no longer works');
 });
 $('joinForm').addEventListener('submit', e => {
@@ -2968,8 +3313,18 @@ if (isGuest) {
 }
 updateCount();
 renderShare();
-if (typeof Peer === 'undefined' || !window.RTCPeerConnection) setStatus('bad', 'This browser cannot make direct connections');
-else startPeer();
+// Connection facts for troubleshooting (run textBridgeDebug() in the browser console). No text content.
+const describe = l => ({ open: l.open, relay: !!l.conn.relay, idleMs: Date.now() - l.lastSeen, queued: l.conn.q ? l.conn.q.length : null,
+  unacked: l.conn.unacked ? l.conn.unacked.length : null, sent: l.conn.base, received: l.conn.expect, held: l.conn.ooo ? l.conn.ooo.size : null, pace: l.conn.pace });
+window.textBridgeDebug = () => ({ role: isGuest ? 'guest' : 'host', code, ver, textLength: ta.value.length, inStep: ta.value === shadow,
+  awaitingFull, composing, sendPending: timer !== null, connecting, direct: DIRECT, pairingService: brokerUp, status: statusEl.textContent,
+  relays: relay.mqs.map(m => m.url + ' ' + (m.ready ? 'up' : 'down')), links: isGuest ? (hostLink ? [describe(hostLink)] : []) : [...links].map(describe) });
+
+startRelay();
+const canDirect = typeof Peer !== 'undefined' && !!window.RTCPeerConnection;
+if (canDirect) startPeer();
+else if (!canRelay) setStatus('bad', 'This browser cannot connect to other devices');
+if (isGuest) connectToHost();
 })();
 </script>
 </body>
